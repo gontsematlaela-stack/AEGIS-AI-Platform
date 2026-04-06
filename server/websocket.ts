@@ -3,11 +3,25 @@ import { Server as SocketIOServer, Socket } from 'socket.io';
 import { SupabaseClient } from '@supabase/supabase-js';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { createClient, RedisClientType } from 'redis';
+import crypto from 'crypto';
 
 interface AuthenticatedSocket extends Socket {
   userId?: string;
   userRole?: string;
   organizationId?: string;
+}
+
+interface CachedAuth {
+  userId: string;
+  role?: string;
+  organizationId?: string;
+}
+
+interface MessageBatch {
+  event: string;
+  payload: unknown;
+  rooms: string[];
+  timestamp: number;
 }
 
 export class WebSocketManager {
@@ -17,6 +31,11 @@ export class WebSocketManager {
   private adapterPubClient: RedisClientType | null = null;
   private adapterSubClient: RedisClientType | null = null;
   private adapterEnabled = false;
+  private messageBatch: MessageBatch[] = [];
+  private batchInterval: NodeJS.Timeout | null = null;
+  private readonly BATCH_INTERVAL_MS = 50;
+  private readonly AUTH_CACHE_TTL = 300;
+  private authCache: Map<string, { auth: CachedAuth; expires: number }> = new Map();
 
   constructor(httpServer: HTTPServer, supabase: SupabaseClient) {
     this.supabase = supabase;
@@ -39,10 +58,71 @@ export class WebSocketManager {
       transports: ['websocket', 'polling'],
       pingInterval: 25000,
       pingTimeout: 20000,
+      maxHttpBufferSize: 1e6,
+      perMessageDeflate: {
+        threshold: 1024,
+      },
     });
 
     this.setupMiddleware();
     this.setupEventHandlers();
+    this.startMessageBatching();
+  }
+
+  private startMessageBatching(): void {
+    this.batchInterval = setInterval(() => {
+      this.flushMessageBatch();
+    }, this.BATCH_INTERVAL_MS);
+  }
+
+  private flushMessageBatch(): void {
+    if (this.messageBatch.length === 0) return;
+
+    const batch = [...this.messageBatch];
+    this.messageBatch = [];
+
+    const grouped = new Map<string, MessageBatch[]>();
+    batch.forEach(msg => {
+      const key = `${msg.event}:${msg.rooms.join(',')}`;
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key)!.push(msg);
+    });
+
+    grouped.forEach((messages, key) => {
+      const [event, roomsStr] = key.split(':');
+      const rooms = roomsStr.split(',');
+      
+      if (messages.length === 1) {
+        rooms.forEach(room => this.io.to(room).emit(event, messages[0].payload));
+      } else {
+        const payloads = messages.map(m => m.payload);
+        rooms.forEach(room => this.io.to(room).emit(`${event}:batch`, payloads));
+      }
+    });
+  }
+
+  private getCachedAuth(token: string): CachedAuth | null {
+    const key = this.hashToken(token);
+    const cached = this.authCache.get(key);
+    if (cached && cached.expires > Date.now()) {
+      return cached.auth;
+    }
+    if (cached) {
+      this.authCache.delete(key);
+    }
+    return null;
+  }
+
+  private cacheAuth(token: string, auth: CachedAuth): void {
+    const key = this.hashToken(token);
+    this.authCache.set(key, {
+      auth,
+      expires: Date.now() + (this.AUTH_CACHE_TTL * 1000),
+    });
+  }
+
+  private hashToken(token: string): string {
+    return crypto.createHash('sha256').update(token).digest('hex').substring(0, 16);
   }
 
   public async initializeScaling(): Promise<void> {
@@ -89,6 +169,14 @@ export class WebSocketManager {
           return next(new Error('Authentication error: No token provided'));
         }
 
+        const cached = this.getCachedAuth(token);
+        if (cached) {
+          socket.userId = cached.userId;
+          socket.userRole = cached.role;
+          socket.organizationId = cached.organizationId;
+          return next();
+        }
+
         const {
           data: { user },
           error,
@@ -104,12 +192,18 @@ export class WebSocketManager {
           .from('profiles')
           .select('role, organization_id')
           .eq('id', user.id)
-          .single();
+          .maybeSingle();
 
         if (profile) {
           socket.userRole = profile.role;
           socket.organizationId = profile.organization_id;
         }
+
+        this.cacheAuth(token, {
+          userId: user.id,
+          role: profile?.role,
+          organizationId: profile?.organization_id,
+        });
 
         next();
       } catch (_err) {
@@ -133,17 +227,7 @@ export class WebSocketManager {
         this.subscribeToAlerts(socket);
       });
 
-      socket.on('subscribe:location', (data: { latitude: number; longitude: number }) => {
-        this.subscribeToLocationUpdates(socket, data);
-      });
 
-      socket.on('escalation:acknowledge', async (data: { escalationId: string }) => {
-        await this.handleEscalationAcknowledge(socket, data.escalationId);
-      });
-
-      socket.on('dispatch:update', async (data: { caseId: string; status: string }) => {
-        await this.handleDispatchUpdate(socket, data);
-      });
 
       socket.on('disconnect', () => {
         this.handleDisconnect(socket);
@@ -156,21 +240,21 @@ export class WebSocketManager {
   }
 
   public broadcastCaseUpdate(caseId: string, update: Record<string, unknown>): void {
-    this.io.to(`case:${caseId}`).emit('case:updated', {
-      caseId,
-      timestamp: new Date().toISOString(),
-      ...update,
+    this.messageBatch.push({
+      event: 'case:updated',
+      payload: { caseId, timestamp: new Date().toISOString(), ...update },
+      rooms: [`case:${caseId}`],
+      timestamp: Date.now(),
     });
   }
 
   public broadcastAlert(alert: Record<string, unknown>, targetRoles: string[]): void {
-    const payload = {
-      timestamp: new Date().toISOString(),
-      ...alert,
-    };
-
-    this.emitToRoles('alert:new', payload, targetRoles, {
-      includeAlertRooms: true,
+    const rooms = targetRoles.flatMap(role => [`role:${role}`, `alerts:${role}`]);
+    this.messageBatch.push({
+      event: 'alert:new',
+      payload: { timestamp: new Date().toISOString(), ...alert },
+      rooms,
+      timestamp: Date.now(),
     });
   }
 
@@ -212,70 +296,7 @@ export class WebSocketManager {
     console.log(`🔔 User ${socket.userId} subscribed to alerts`);
   }
 
-  private subscribeToLocationUpdates(
-    socket: AuthenticatedSocket,
-    data: { latitude: number; longitude: number }
-  ): void {
-    socket.data.location = data;
-    socket.join('location:live');
-    console.log(`📍 User ${socket.userId} sharing location`);
-  }
 
-  private async handleEscalationAcknowledge(
-    socket: AuthenticatedSocket,
-    escalationId: string
-  ): Promise<void> {
-    try {
-      const { error } = await this.supabase
-        .from('escalation_events')
-        .update({
-          acknowledged_at: new Date().toISOString(),
-          acknowledged_by: socket.userId,
-        })
-        .eq('id', escalationId);
-
-      if (error) throw error;
-
-      this.io.emit('escalation:acknowledged', {
-        escalationId,
-        acknowledgedBy: socket.userId,
-        timestamp: new Date().toISOString(),
-      });
-
-      console.log(`✅ Escalation ${escalationId} acknowledged by ${socket.userId}`);
-    } catch (err) {
-      console.error('Failed to acknowledge escalation:', err);
-      socket.emit('error', { message: 'Failed to acknowledge escalation' });
-    }
-  }
-
-  private async handleDispatchUpdate(
-    socket: AuthenticatedSocket,
-    data: { caseId: string; status: string }
-  ): Promise<void> {
-    try {
-      const { error } = await this.supabase
-        .from('case_reports')
-        .update({
-          status: data.status,
-          updated_at: new Date().toISOString(),
-          updated_by: socket.userId,
-        })
-        .eq('id', data.caseId);
-
-      if (error) throw error;
-
-      this.broadcastCaseUpdate(data.caseId, {
-        status: data.status,
-        updatedBy: socket.userId,
-      });
-
-      console.log(`🚨 Dispatch updated for case ${data.caseId}: ${data.status}`);
-    } catch (err) {
-      console.error('Failed to update dispatch:', err);
-      socket.emit('error', { message: 'Failed to update dispatch' });
-    }
-  }
 
   private trackUserConnection(userId: string, socketId: string): void {
     if (!this.connectedUsers.has(userId)) {
@@ -300,22 +321,7 @@ export class WebSocketManager {
     }
   }
 
-  private emitToRoles(
-    event: string,
-    payload: unknown,
-    targetRoles: string[],
-    options?: { includeAlertRooms?: boolean }
-  ): void {
-    const uniqueRoles = [...new Set(targetRoles.filter(Boolean))];
 
-    uniqueRoles.forEach((role) => {
-      this.io.to(`role:${role}`).emit(event, payload);
-
-      if (options?.includeAlertRooms) {
-        this.io.to(`alerts:${role}`).emit(event, payload);
-      }
-    });
-  }
 
   private handleDisconnect(socket: AuthenticatedSocket): void {
     if (socket.userId) {
@@ -368,19 +374,15 @@ export class WebSocketManager {
     return this.connectedUsers.size;
   }
 
-  public getHealthStatus(): {
-    adapter: 'redis' | 'local';
-    adapterReady: boolean;
-    redisConfigured: boolean;
-    socketCount: number;
-    userCount: number;
-  } {
+  public getHealthStatus() {
     return {
       adapter: this.adapterEnabled ? 'redis' : 'local',
       adapterReady: this.adapterEnabled,
       redisConfigured: Boolean(this.resolveRedisUrl()),
       socketCount: this.io.engine.clientsCount,
       userCount: this.connectedUsers.size,
+      batchQueueSize: this.messageBatch.length,
+      authCacheSize: this.authCache.size,
     };
   }
 
@@ -389,6 +391,12 @@ export class WebSocketManager {
   }
 
   public async shutdown(): Promise<void> {
+    if (this.batchInterval) {
+      clearInterval(this.batchInterval);
+      this.batchInterval = null;
+    }
+    this.flushMessageBatch();
+    this.authCache.clear();
     await this.closeAdapterClients();
     await new Promise<void>((resolve) => {
       this.io.close(() => resolve());
