@@ -352,8 +352,8 @@ CORS_ORIGIN=https://intelligence-secure-scalable-1.onrender.com
 
 3. **Optional Services** (Not configured)
    ```env
-   TWILIO_ACCOUNT_SID=[YOUR-TWILIO-ACCOUNT-SID]
-   TWILIO_AUTH_TOKEN=[YOUR-TWILIO-AUTH-TOKEN]
+   TWILIO_ACCOUNT_SID=[replace-with-twilio-account-sid]
+   TWILIO_AUTH_TOKEN=[replace-with-twilio-auth-token]
    TELKOM_API_KEY=your_api_key_here
    REDIS_URL=# Not set
    ```
